@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Birthday Pinball 2</title>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka+One&display=swap" rel="stylesheet">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #03030c;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+  overflow: hidden;
+  font-family: 'Fredoka One', cursive;
+  touch-action: none;
+}
+#gameWrapper { position: relative; }
+#gameCanvas  { display: block; }
+.flipBtn {
+  position: absolute;
+  bottom: 14px;
+  border-radius: 50%;
+  background: rgba(0,200,255,0.12);
+  border: 2px solid rgba(0,200,255,0.45);
+  color: rgba(0,220,255,0.9);
+  display: flex; align-items: center; justify-content: center;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  cursor: pointer;
+  transition: background 0.08s;
+  z-index: 10;
+}
+.flipBtn:active { background: rgba(0,200,255,0.35); }
+#btnLeft  { left: 14px; }
+#btnRight { right: 14px; }
+#overlay {
+  position: absolute; inset: 0;
+  background: rgba(2,2,14,0.93);
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  color: #fff; z-index: 20; gap: 22px;
+}
+#overlay h1 {
+  font-size: 2em; color: #ffd700;
+  text-shadow: 0 0 28px rgba(255,215,0,0.55), 0 0 60px rgba(255,215,0,0.2);
+}
+#overlay .sub {
+  color: #00ccff; font-size: 0.95em;
+  text-align: center; padding: 0 32px; line-height: 1.65;
+  text-shadow: 0 0 12px rgba(0,200,255,0.4);
+}
+#overlay .fscore { font-size: 2.2em; color: #ffd700; text-shadow: 0 0 20px rgba(255,215,0,0.5); }
+#playBtn {
+  background: transparent;
+  border: 2px solid #ffd700; color: #ffd700;
+  font-family: 'Fredoka One', cursive; font-size: 1.3em;
+  padding: 11px 42px; border-radius: 40px; cursor: pointer;
+  letter-spacing: 1px; text-shadow: 0 0 10px rgba(255,215,0,0.35);
+  box-shadow: 0 0 22px rgba(255,215,0,0.18);
+  transition: all 0.18s;
+}
+#playBtn:hover { background: rgba(255,215,0,0.1); box-shadow: 0 0 34px rgba(255,215,0,0.38); }
+#overlay.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="gameWrapper">
+  <canvas id="gameCanvas"></canvas>
+  <button class="flipBtn" id="btnLeft">◣</button>
+  <button class="flipBtn" id="btnRight">◢</button>
+  <div id="overlay">
+    <h1>Birthday Pinball 2</h1>
+    <div class="sub">Z / X keys · Space to charge plunger<br>Or use the buttons below</div>
+    <button id="playBtn">Play</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<script>
+'use strict';
+const { Engine, World, Runner, Bodies, Body, Constraint, Events } = Matter;
+
+// ── Layout constants ──────────────────────────────────────────────────────────
+const W = 400, H = 700, WALL = 18, BALL_R = 10;
+const DIVIDER_X   = 346;          // plunger lane separator
+const LANE_MID_X  = (DIVIDER_X + W) / 2; // ~373
+
+// Flipper geometry
+const FL_LEN = 68, FL_THICK = 10;
+const FL_L_PIV = { x: 110, y: 612 };
+const FL_R_PIV = { x: 290, y: 612 };
+const FL_L_UP = -0.46, FL_L_DN =  0.38;
+const FL_R_UP =  0.46, FL_R_DN = -0.38;
+const FL_SPEED_UP = 0.44, FL_SPEED_DN = 0.18;
+
+// Bumper data
+const BALLOONS = [
+  { x: 108, y: 172, color: '#cc2244', glow: '#ff4466' },
+  { x: 200, y: 130, color: '#b8920a', glow: '#ffd700' },
+  { x: 292, y: 172, color: '#1144bb', glow: '#4488ff' },
+];
+const CAKE    = { x: 190, y: 268, w: 76, h: 46 };
+const CANDLES = [
+  { x: 136, y: 380 }, { x: 170, y: 380 },
+  { x: 220, y: 380 }, { x: 254, y: 380 },
+];
+const GIFTS = [
+  { x: 82,  y: 292, color: '#7a1a2a', glow: '#cc2244' },
+  { x: 308, y: 292, color: '#1a4a7a', glow: '#2288cc' },
+];
+
+const PTS = { balloon: 100, cake: 200, candle: 50, gift: 150 };
+const BONUS_CANDLES = 500, BONUS_CAKE = 1000;
+
+// ── State ─────────────────────────────────────────────────────────────────────
+let engine, world, runner;
+let ball, lFlip, rFlip;
+let balloonBodies = [], candleBodies = [], giftBodies = [], cakeBody;
+let drainSensor;
+let balloonState = [], candleState = [], giftFlash = [];
+let cakeHits = 0, activeFlash = new Set();
+let floatTexts = [], confetti = [];
+let score = 0, lives = 3;
+let gameState = 'idle';
+let leftDown = false, rightDown = false;
+let plungerHeld = false, plungerT0 = 0;
+
+// ── Canvas ────────────────────────────────────────────────────────────────────
+const canvas  = document.getElementById('gameCanvas');
+const ctx     = canvas.getContext('2d');
+const wrapper = document.getElementById('gameWrapper');
+const overlay = document.getElementById('overlay');
+let sc = 1;
+
+function resize() {
+  sc = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.width  = Math.round(W * sc);
+  canvas.height = Math.round(H * sc);
+  wrapper.style.width  = canvas.width  + 'px';
+  wrapper.style.height = canvas.height + 'px';
+  const bs = Math.max(56, Math.round(76 * sc));
+  document.querySelectorAll('.flipBtn').forEach(b => {
+    b.style.width = b.style.height = bs + 'px';
+    b.style.fontSize = Math.round(24 * sc) + 'px';
+    b.style.bottom = Math.round(12 * sc) + 'px';
+  });
+  document.getElementById('btnLeft').style.left   = Math.round(12 * sc) + 'px';
+  document.getElementById('btnRight').style.right = Math.round(12 * sc) + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ── Physics ───────────────────────────────────────────────────────────────────
+function S(extra) { return { isStatic: true, friction: 0, restitution: 0.3, ...extra }; }
+
+function initPhysics() {
+  if (runner) Runner.stop(runner);
+  engine = Engine.create({ gravity: { y: 2.1 } });
+  world  = engine.world;
+  runner = Runner.create();
+
+  // Outer walls
+  const topWall  = Bodies.rectangle(W/2, -10, W, 20, S());
+  const leftWall = Bodies.rectangle(-10, H/2, 20, H, S());
+  const rightWall= Bodies.rectangle(W+10, H/2, 20, H, S());
+
+  // Plunger lane divider — starts at y=58 so ball can exit into main table at top
+  const divH = H - 58;
+  const divider = Bodies.rectangle(DIVIDER_X, 58 + divH/2, 5, divH, S());
+
+  // Angled guide at top of lane redirects ball leftward into table
+  const laneGuide = Bodies.rectangle(DIVIDER_X + 16, 44, 40, 7, S({ restitution: 0.5, angle: -0.72 }));
+
+  // Slingshots
+  const slL = Bodies.rectangle(60,  536, 70, 10, S({ restitution: 0.95, angle:  0.52 }));
+  const slR = Bodies.rectangle(320, 536, 70, 10, S({ restitution: 0.95, angle: -0.52 }));
+
+  // Lower guides channeling ball toward drain
+  const gdL = Bodies.rectangle(54,  594, 56, 8, S({ angle:  0.58 }));
+  const gdR = Bodies.rectangle(296, 594, 56, 8, S({ angle: -0.58 }));
+
+  // Plunger lane floor
+  const laneFloor = Bodies.rectangle(DIVIDER_X + (W - DIVIDER_X)/2, H - WALL/2, W - DIVIDER_X + 20, WALL, S());
+
+  // Drain sensor
+  drainSensor = Bodies.rectangle(W/2 - 30, H + 12, 240, 22, { isStatic: true, isSensor: true, label: 'drain' });
+
+  World.add(world, [topWall, leftWall, rightWall, divider, laneGuide, slL, slR, gdL, gdR, laneFloor, drainSensor]);
+
+  buildFlippers();
+  spawnBall();
+  buildBumpers();
+
+  Events.on(engine, 'collisionStart', onCollision);
+  Events.on(engine, 'afterUpdate',    onAfterUpdate);
+  Runner.run(runner, engine);
+}
+
+function buildFlippers() {
+  const fo = { isStatic: false, friction: 0, frictionAir: 0.25, restitution: 0.04, density: 90, label: 'flipper' };
+
+  lFlip = Bodies.rectangle(FL_L_PIV.x + FL_LEN/2, FL_L_PIV.y, FL_LEN, FL_THICK, fo);
+  rFlip = Bodies.rectangle(FL_R_PIV.x - FL_LEN/2, FL_R_PIV.y, FL_LEN, FL_THICK, fo);
+
+  Body.setInertia(lFlip, Infinity);
+  Body.setInertia(rFlip, Infinity);
+  Body.setAngle(lFlip, FL_L_DN);
+  Body.setAngle(rFlip, FL_R_DN);
+
+  const lPin = Constraint.create({ pointA: FL_L_PIV, bodyB: lFlip, pointB: { x: -FL_LEN/2, y: 0 }, stiffness: 1, length: 0 });
+  const rPin = Constraint.create({ pointA: FL_R_PIV, bodyB: rFlip, pointB: { x:  FL_LEN/2, y: 0 }, stiffness: 1, length: 0 });
+
+  World.add(world, [lFlip, rFlip, lPin, rPin]);
+}
+
+function spawnBall() {
+  if (ball) World.remove(world, ball);
+  ball = Bodies.circle(LANE_MID_X, H - WALL - 28, BALL_R, {
+    restitution: 0.5, friction: 0.004, frictionAir: 0.004, density: 0.005, label: 'ball'
+  });
+  World.add(world, ball);
+}
+
+function buildBumpers() {
+  balloonState  = BALLOONS.map(() => ({ popped: false, respawnAt: 0 }));
+  balloonBodies = BALLOONS.map((d, i) =>
+    Bodies.circle(d.x, d.y, 22, { isStatic: true, restitution: 1.45, friction: 0, label: 'balloon_' + i })
+  );
+  candleState  = CANDLES.map(() => ({ lit: true }));
+  candleBodies = CANDLES.map((d, i) =>
+    Bodies.rectangle(d.x, d.y, 11, 36, { isStatic: true, restitution: 0.7, friction: 0, label: 'candle_' + i })
+  );
+  giftFlash  = GIFTS.map(() => 0);
+  giftBodies = GIFTS.map((d, i) =>
+    Bodies.rectangle(d.x, d.y, 34, 34, { isStatic: true, restitution: 0.9, friction: 0, label: 'gift_' + i })
+  );
+  cakeHits = 0;
+  cakeBody = Bodies.rectangle(CAKE.x, CAKE.y, CAKE.w, CAKE.h, { isStatic: true, restitution: 0.7, friction: 0, label: 'cake' });
+  World.add(world, [...balloonBodies, ...candleBodies, ...giftBodies, cakeBody]);
+}
+
+// ── Flipper update ────────────────────────────────────────────────────────────
+function onAfterUpdate() { moveFlipper(lFlip, leftDown,  FL_L_UP, FL_L_DN); moveFlipper(rFlip, rightDown, FL_R_UP, FL_R_DN); }
+function moveFlipper(f, pressed, up, dn) {
+  const diff = (pressed ? up : dn) - f.angle;
+  if (Math.abs(diff) < 0.02) { Body.setAngle(f, pressed ? up : dn); Body.setAngularVelocity(f, 0); }
+  else Body.setAngularVelocity(f, diff > 0 ? (pressed ? FL_SPEED_UP : FL_SPEED_DN) : -(pressed ? FL_SPEED_UP : FL_SPEED_DN));
+}
+
+// ── Collisions ────────────────────────────────────────────────────────────────
+function onCollision(e) {
+  e.pairs.forEach(({ bodyA, bodyB }) => {
+    const tag = [bodyA.label, bodyB.label].find(l => l && l !== 'ball' && l !== 'flipper');
+    if (!tag) return;
+    if (tag === 'drain') { onDrain(); return; }
+    if (tag.startsWith('balloon_')) {
+      const i = +tag.slice(8);
+      if (!balloonState[i].popped) {
+        balloonState[i] = { popped: true, respawnAt: Date.now() + 3200 };
+        World.remove(world, balloonBodies[i]);
+        score += PTS.balloon; floatAt(BALLOONS[i].x, BALLOONS[i].y, PTS.balloon);
+        burst(BALLOONS[i].x, BALLOONS[i].y, [BALLOONS[i].color, '#fff', '#ffd700']);
+        flash(tag);
+      }
+    } else if (tag === 'cake') {
+      if (cakeHits < 5) {
+        cakeHits++;
+        score += PTS.cake; floatAt(CAKE.x, CAKE.y, PTS.cake);
+        flash('cake');
+        if (cakeHits >= 5) { score += BONUS_CAKE; floatAt(CAKE.x, CAKE.y - 28, BONUS_CAKE); setTimeout(() => { cakeHits = 0; }, 3500); }
+      }
+    } else if (tag.startsWith('candle_')) {
+      const i = +tag.slice(7);
+      if (candleState[i].lit) {
+        candleState[i].lit = false;
+        score += PTS.candle; floatAt(CANDLES[i].x, CANDLES[i].y, PTS.candle);
+        flash(tag);
+        if (candleState.every(c => !c.lit)) { score += BONUS_CANDLES; floatAt(190, 362, BONUS_CANDLES); setTimeout(() => candleState.forEach(c => c.lit = true), 3500); }
+      }
+    } else if (tag.startsWith('gift_')) {
+      const i = +tag.slice(5);
+      score += PTS.gift; floatAt(GIFTS[i].x, GIFTS[i].y, PTS.gift);
+      giftFlash[i] = Date.now() + 230;
+      burst(GIFTS[i].x, GIFTS[i].y, [GIFTS[i].glow, '#ffd700', '#fff']);
+    }
+  });
+}
+
+function flash(tag) { activeFlash.add(tag); setTimeout(() => activeFlash.delete(tag), 200); }
+
+function onDrain() {
+  if (gameState !== 'playing') return;
+  gameState = 'dead'; lives--;
+  setTimeout(() => {
+    if (lives <= 0) { gameState = 'gameover'; showOver(); }
+    else { spawnBall(); gameState = 'playing'; }
+  }, 900);
+}
+
+function floatAt(x, y, pts) { floatTexts.push({ x, y, text: '+' + pts, alpha: 1, vy: -1.1 }); }
+
+function burst(x, y, colors) {
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 1.5 + Math.random() * 3;
+    confetti.push({ x, y, vx: Math.cos(a)*sp, vy: Math.sin(a)*sp - 1.5, r: 3 + Math.random()*4, color: colors[i%colors.length], life: 1 });
+  }
+}
+
+function checkRespawns() {
+  const now = Date.now();
+  balloonState.forEach((bs, i) => {
+    if (bs.popped && now >= bs.respawnAt) {
+      bs.popped = false;
+      balloonBodies[i] = Bodies.circle(BALLOONS[i].x, BALLOONS[i].y, 22, { isStatic: true, restitution: 1.45, friction: 0, label: 'balloon_' + i });
+      World.add(world, balloonBodies[i]);
+    }
+  });
+}
+
+// ── Plunger ───────────────────────────────────────────────────────────────────
+function startPlunger() {
+  if (gameState !== 'playing' || !ball || ball.position.x < DIVIDER_X) return;
+  plungerHeld = true; plungerT0 = Date.now();
+}
+function releasePlunger() {
+  if (!plungerHeld) return;
+  plungerHeld = false;
+  const t = Math.min(Date.now() - plungerT0, 900) / 900;
+  if (ball) Body.applyForce(ball, ball.position, { x: 0, y: -(0.013 + t * 0.062) });
+}
+
+// ── Overlay ───────────────────────────────────────────────────────────────────
+function showOver() {
+  overlay.classList.remove('hidden');
+  overlay.innerHTML = `<h1>Game Over</h1><div class="fscore">${score.toLocaleString()}</div><div class="sub">Happy Birthday!</div><button id="playBtn" onclick="startGame()">Play Again</button>`;
+}
+function startGame() {
+  score = 0; lives = 3; floatTexts = []; confetti = []; activeFlash.clear();
+  gameState = 'playing';
+  overlay.classList.add('hidden');
+  initPhysics();
+}
+document.getElementById('playBtn').addEventListener('click', startGame);
+
+// ── Controls ──────────────────────────────────────────────────────────────────
+const btnL = document.getElementById('btnLeft');
+const btnR = document.getElementById('btnRight');
+function pd(e) { e.preventDefault(); }
+btnL.addEventListener('pointerdown',   e => { pd(e); leftDown  = true;  });
+btnL.addEventListener('pointerup',     e => { pd(e); leftDown  = false; });
+btnL.addEventListener('pointercancel', () => leftDown  = false);
+btnR.addEventListener('pointerdown',   e => { pd(e); rightDown = true;  });
+btnR.addEventListener('pointerup',     e => { pd(e); rightDown = false; });
+btnR.addEventListener('pointercancel', () => rightDown = false);
+
+canvas.addEventListener('pointerdown',  e => { pd(e); startPlunger(); });
+canvas.addEventListener('pointerup',    e => { pd(e); releasePlunger(); });
+canvas.addEventListener('pointercancel',() => releasePlunger());
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'z' || e.key === 'Z') leftDown  = true;
+  if (e.key === 'x' || e.key === 'X') rightDown = true;
+  if (e.code === 'Space') { e.preventDefault(); startPlunger(); }
+});
+window.addEventListener('keyup', e => {
+  if (e.key === 'z' || e.key === 'Z') leftDown  = false;
+  if (e.key === 'x' || e.key === 'X') rightDown = false;
+  if (e.code === 'Space') releasePlunger();
+});
+
+// ── Draw helpers ──────────────────────────────────────────────────────────────
+function glow(c, b)  { ctx.shadowColor = c; ctx.shadowBlur = b * sc; }
+function noGlow()    { ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; }
+
+function drawBg() {
+  ctx.fillStyle = '#04040e';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  // Stars
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  for (let i = 0; i < 60; i++) {
+    // deterministic fake stars based on index
+    const sx = ((i * 173 + 47) % (DIVIDER_X - WALL)) + WALL;
+    const sy = ((i * 251 + 83) % (H - 50)) + 50;
+    const sr = (i % 3 === 0) ? 1.2 : 0.7;
+    ctx.beginPath();
+    ctx.arc(sx * sc, sy * sc, sr * sc, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Playfield
+  const pfX = WALL * sc, pfY = 44 * sc;
+  const pfW = (DIVIDER_X - WALL) * sc, pfH = (H - 44) * sc;
+  const g = ctx.createLinearGradient(pfX, pfY, pfX, pfY + pfH);
+  g.addColorStop(0, '#0c0c24');
+  g.addColorStop(1, '#07071a');
+  ctx.fillStyle = g;
+  ctx.fillRect(pfX, pfY, pfW, pfH);
+  // Neon border
+  glow('#4433aa', 10);
+  ctx.strokeStyle = 'rgba(80,60,180,0.5)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(pfX, pfY, pfW, pfH);
+  noGlow();
+  // Plunger lane bg
+  ctx.fillStyle = '#060616';
+  ctx.fillRect(DIVIDER_X * sc, pfY, (W - DIVIDER_X) * sc, pfH);
+}
+
+function drawSlingshots() {
+  [{ x: 60, y: 536, a: 0.52 }, { x: 320, y: 536, a: -0.52 }].forEach(sl => {
+    ctx.save();
+    ctx.translate(sl.x * sc, sl.y * sc);
+    ctx.rotate(sl.a);
+    glow('#aa33ff', 14);
+    ctx.fillStyle = '#7711cc';
+    ctx.beginPath(); ctx.roundRect(-35*sc, -5*sc, 70*sc, 10*sc, 5*sc); ctx.fill();
+    noGlow();
+    ctx.restore();
+  });
+}
+
+function drawBalloon(d, i) {
+  const f = activeFlash.has('balloon_' + i);
+  ctx.save();
+  ctx.translate(d.x * sc, d.y * sc);
+  const r = 22 * sc;
+  // string
+  ctx.beginPath(); ctx.moveTo(0, r); ctx.quadraticCurveTo(5*sc, (r+14)*sc, 1*sc, (r+28)*sc);
+  ctx.strokeStyle = 'rgba(200,200,200,0.45)'; ctx.lineWidth = 1.4; ctx.stroke();
+  // body glow + fill
+  if (!f) glow(d.glow, 22);
+  ctx.beginPath(); ctx.ellipse(0, 0, r, r*1.12, 0, 0, Math.PI*2);
+  ctx.fillStyle = f ? '#ffffff' : d.color; ctx.fill();
+  noGlow();
+  // shine
+  const sh = ctx.createRadialGradient(-r*.28, -r*.3, 1, -r*.28, -r*.3, r*.52);
+  sh.addColorStop(0, 'rgba(255,255,255,0.42)'); sh.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = sh;
+  ctx.beginPath(); ctx.ellipse(0, 0, r, r*1.12, 0, 0, Math.PI*2); ctx.fill();
+  // knot
+  ctx.beginPath(); ctx.arc(0, r*1.04, 3*sc, 0, Math.PI*2);
+  ctx.fillStyle = d.color; ctx.fill();
+  ctx.restore();
+}
+
+function drawCake() {
+  const f = activeFlash.has('cake');
+  const { x, y, w, h } = CAKE;
+  const tiers = Math.max(1, 3 - Math.floor(cakeHits / 2));
+  const tierColors = ['#b8860a','#c8980e','#ddb020'];
+  ctx.save(); ctx.translate(x * sc, y * sc);
+  if (!f) glow('#ffd700', 18);
+  for (let t = 0; t < tiers; t++) {
+    const tw = (w - t * 14) * sc, th = (h / 2.8) * sc;
+    const ty = (-t * th * 0.95) + (tiers - 1) * th * 0.48;
+    ctx.beginPath(); ctx.roundRect(-tw/2, ty - th/2, tw, th, 5*sc);
+    ctx.fillStyle = f ? '#fff' : tierColors[t]; ctx.fill();
+    if (!f) {
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      for (let d = 0; d < 5; d++) { ctx.beginPath(); ctx.arc(-tw/2 + (d+0.5)*tw/5, ty - th/2 + 3*sc, 2.8*sc, 0, Math.PI*2); ctx.fill(); }
+    }
+  }
+  noGlow(); ctx.restore();
+}
+
+function drawCandle(d, i) {
+  const lit = candleState[i].lit;
+  ctx.save(); ctx.translate(d.x * sc, d.y * sc);
+  const cw = 10*sc, ch = 36*sc;
+  if (lit) glow('#ffe082', 8);
+  ctx.fillStyle = lit ? '#f0ead6' : '#444';
+  ctx.fillRect(-cw/2, -ch/2, cw, ch);
+  noGlow();
+  if (lit) {
+    const fl = 0.9 + Math.random() * 0.22;
+    ctx.save(); ctx.translate(0, -ch/2 - 7*sc*fl);
+    glow('#ff8800', 16);
+    ctx.beginPath(); ctx.ellipse(0, 0, 4*sc, 9*sc*fl, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#ee6600'; ctx.fill();
+    glow('#ffffaa', 12);
+    ctx.beginPath(); ctx.ellipse(0, 2*sc, 2.5*sc, 5.5*sc*fl, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#fff9c4'; ctx.fill();
+    noGlow(); ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawGift(d, i) {
+  const f = Date.now() < giftFlash[i];
+  const size = 34 * sc;
+  ctx.save(); ctx.translate(d.x * sc, d.y * sc);
+  if (!f) glow(d.glow, 14);
+  ctx.fillStyle = f ? '#fff' : d.color;
+  ctx.fillRect(-size/2, -size/2, size, size);
+  noGlow();
+  glow('#ffd700', 10);
+  ctx.strokeStyle = f ? d.color : '#ffd700'; ctx.lineWidth = 3*sc;
+  ctx.beginPath(); ctx.moveTo(0,-size/2); ctx.lineTo(0,size/2); ctx.moveTo(-size/2,0); ctx.lineTo(size/2,0); ctx.stroke();
+  ctx.fillStyle = f ? d.color : '#ffd700';
+  ctx.beginPath(); ctx.ellipse(-7*sc,-7*sc,7*sc,4*sc,-0.5,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse( 7*sc,-7*sc,7*sc,4*sc, 0.5,0,Math.PI*2); ctx.fill();
+  noGlow(); ctx.restore();
+}
+
+function drawBall() {
+  if (!ball) return;
+  const x = ball.position.x * sc, y = ball.position.y * sc, r = BALL_R * sc;
+  glow('#aaddff', 22);
+  const g = ctx.createRadialGradient(x-r*.32, y-.36*r, r*.04, x, y, r);
+  g.addColorStop(0,   '#ffffff');
+  g.addColorStop(0.3, '#cce8ff');
+  g.addColorStop(0.7, '#8899bb');
+  g.addColorStop(1,   '#3a4466');
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2);
+  ctx.fillStyle = g; ctx.fill();
+  noGlow();
+}
+
+function drawFlippers() {
+  [[lFlip, FL_LEN], [rFlip, FL_LEN]].forEach(([f]) => {
+    if (!f) return;
+    ctx.save();
+    ctx.translate(f.position.x * sc, f.position.y * sc);
+    ctx.rotate(f.angle);
+    glow('#00d4ff', 18);
+    ctx.beginPath(); ctx.roundRect(-FL_LEN*sc/2, -FL_THICK*sc/2, FL_LEN*sc, FL_THICK*sc, FL_THICK*sc/2);
+    ctx.fillStyle = '#00c4ee'; ctx.fill();
+    noGlow(); ctx.restore();
+  });
+}
+
+function drawPlunger() {
+  if (!ball || ball.position.x < DIVIDER_X - 5) return;
+  const lx = DIVIDER_X * sc, lw = (W - DIVIDER_X) * sc, by = (H - WALL) * sc;
+  const cx = lx + lw / 2;
+  if (plungerHeld) {
+    const t = Math.min(Date.now() - plungerT0, 900) / 900;
+    const bh = t * 56 * sc;
+    const col = `hsl(${(1-t)*118},100%,52%)`;
+    glow(col, 12);
+    ctx.fillStyle = col;
+    ctx.fillRect(cx - 6*sc, by - bh - 8*sc, 12*sc, bh);
+    noGlow();
+    const comp = t * 18 * sc;
+    ctx.fillStyle = '#777'; ctx.fillRect(cx - 5*sc, by - 12*sc + comp, 10*sc, 12*sc);
+  } else {
+    ctx.fillStyle = '#555'; ctx.fillRect(cx - 5*sc, by - 12*sc, 10*sc, 12*sc);
+  }
+}
+
+function drawHUD() {
+  const bh = 44 * sc;
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, canvas.width, bh);
+  ctx.strokeStyle = 'rgba(255,215,0,0.12)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, bh); ctx.lineTo(canvas.width, bh); ctx.stroke();
+  const fs = Math.round(14 * sc);
+  ctx.font = `bold ${fs}px 'Fredoka One', cursive`;
+  ctx.textBaseline = 'middle';
+  glow('#ffd700', 8);
+  ctx.fillStyle = '#ffd700'; ctx.textAlign = 'left';
+  ctx.fillText('Birthday Pinball 2', 10*sc, bh/2);
+  noGlow();
+  glow('#00ccff', 8);
+  ctx.fillStyle = '#00ccff'; ctx.textAlign = 'right';
+  ctx.fillText(score.toLocaleString(), (W - 8)*sc, bh/2 - 7*sc);
+  noGlow();
+  ctx.fillStyle = '#ffd700'; ctx.font = `${Math.round(15*sc)}px serif`;
+  ctx.fillText('♦'.repeat(lives) + '◇'.repeat(3-lives), (W - 8)*sc, bh/2 + 8*sc);
+  ctx.textAlign = 'left';
+}
+
+function drawFloatTexts() {
+  floatTexts.forEach(ft => {
+    ctx.save(); ctx.globalAlpha = ft.alpha;
+    glow('#ffd700', 10); ctx.fillStyle = '#ffd700';
+    ctx.font = `bold ${Math.round(12*sc)}px 'Fredoka One', cursive`;
+    ctx.textAlign = 'center';
+    ctx.fillText(ft.text, ft.x * sc, ft.y * sc);
+    noGlow(); ctx.restore();
+  });
+}
+
+function drawConfetti() {
+  confetti.forEach(p => {
+    ctx.save(); ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x*sc, p.y*sc, p.r*sc, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  });
+}
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+function loop() {
+  requestAnimationFrame(loop);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  drawBg();
+  if (gameState === 'idle') return;
+
+  checkRespawns();
+  confetti.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy += 0.09; p.life -= 0.022; });
+  confetti = confetti.filter(p => p.life > 0);
+  floatTexts.forEach(ft => { ft.y += ft.vy; ft.alpha -= 0.016; });
+  floatTexts = floatTexts.filter(ft => ft.alpha > 0);
+
+  drawSlingshots();
+  BALLOONS.forEach((d, i) => { if (!balloonState[i].popped) drawBalloon(d, i); });
+  drawCake();
+  CANDLES.forEach((d, i) => drawCandle(d, i));
+  GIFTS.forEach((d, i) => drawGift(d, i));
+  drawFlippers();
+  drawBall();
+  drawPlunger();
+  drawConfetti();
+  drawFloatTexts();
+  drawHUD();
+
+  if (gameState === 'dead') {
+    ctx.fillStyle = 'rgba(255,0,0,0.1)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+}
+loop();
+</script>
+</body>
+</html>
